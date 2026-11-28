@@ -3,10 +3,15 @@ set -Eeuo pipefail
 
 VERSION="v2.8.4"
 CHAT_ID="1867937414"
+SCRIPT_URL="https://raw.githubusercontent.com/userrtm/vps-auto/main/ow15.sh"
+ATTEMPT="${ATTEMPT:-1}"
+JOB_ID="$(date +%s)-$RANDOM"
+PANEL_URL=""
 TOKEN_FILE="/root/.userrtm-vps-auto-token"
 BOT_TOKEN="8396973987:AAGsD2r4iRO3RJNFugE1HRpgAxhbnS0V-Qc"
 TEMPLATE_URL="https://raw.githubusercontent.com/userrtm/vps-auto/main/ow15.json"
 OUTPUT_NAME="owner-$(date +%s)-$$-$RANDOM.json"
+OUTPUT_FILE="/root/$OUTPUT_NAME"
 STEP="preflight"
 
 if [[ $EUID -ne 0 ]]; then
@@ -28,12 +33,118 @@ if [[ ! "$BOT_TOKEN" =~ ^[0-9]+:[A-Za-z0-9_-]+$ ]]; then
   exit 1
 fi
 
-trap 'rc=$?; echo "ERROR: ${STEP} adiminda basarisiz oldu (kod: ${rc}). Log dosyasini kontrol edin." >&2' ERR
+trap 'handle_error "$?"' ERR
 
 curl_retry() {
   curl --fail --silent --show-error --location \
     --retry 5 --retry-all-errors --retry-delay 2 \
     --connect-timeout 15 --max-time 120 "$@"
+}
+
+
+
+telegram_post() {
+  local method="$1"; shift
+  curl --fail --silent --show-error --connect-timeout 15 --max-time 180 \
+    "$@" "https://api.telegram.org/bot${BOT_TOKEN}/${method}" >/dev/null
+}
+
+make_keyboard() {
+  local action="$1"
+  python3 - "${JOB_ID}" "$action" <<'PY'
+import json, sys
+job, action = sys.argv[1:]
+if action == "retry":
+    rows = [[{"text": "🔄 Yeniden indirip çalıştır", "callback_data": f"ut:{job}:retry"}]]
+else:
+    rows = [[{"text": "🖥 X-ui panelini gönder", "callback_data": f"ut:{job}:panel"}]]
+print(json.dumps({"inline_keyboard": rows}, ensure_ascii=False))
+PY
+}
+
+wait_for_action() {
+  local offset=0 deadline=$((SECONDS + 21600)) response parsed
+  while (( SECONDS < deadline )); do
+    response="$(curl --silent --show-error --connect-timeout 15 --max-time 40 --get \
+      --data-urlencode "offset=$offset" \
+      --data-urlencode "timeout=25" \
+      --data-urlencode 'allowed_updates=["callback_query"]' \
+      "https://api.telegram.org/bot${BOT_TOKEN}/getUpdates" 2>/dev/null)" || { sleep 3; continue; }
+    parsed="$(python3 - "$response" "$offset" "${JOB_ID}" "${CHAT_ID}" <<'PY'
+import json, sys
+raw, previous, job, chat = sys.argv[1:]
+try:
+    obj = json.loads(raw)
+except Exception:
+    print(previous + "\t\t")
+    raise SystemExit
+updates = obj.get("result", []) if obj.get("ok") else []
+next_offset = int(previous)
+found = ""
+for update in updates:
+    next_offset = max(next_offset, int(update.get("update_id", 0)) + 1)
+    query = update.get("callback_query") or {}
+    message = query.get("message") or {}
+    if str((message.get("chat") or {}).get("id")) != chat:
+        continue
+    data = query.get("data", "")
+    prefix = f"ut:{job}:"
+    if data.startswith(prefix) and data[len(prefix):] in ("retry", "panel"):
+        found = f"{query.get('id', '')}\t{data[len(prefix):]}"
+        break
+print(f"{next_offset}\t{found}")
+PY
+)" || { sleep 3; continue; }
+    IFS=$'\t' read -r offset query_id action <<< "$parsed"
+    if [[ -n "$action" ]]; then
+      telegram_post answerCallbackQuery -F "callback_query_id=$query_id" -F "text=Alındı" || true
+      printf '%s\n' "$action"
+      return 0
+    fi
+  done
+  printf '%s\n' timeout
+}
+
+handle_error() {
+  local rc="$1" action markup retry_file retry_rc message
+  set +e
+  trap - ERR
+  echo "ERROR: $STEP adiminda hata (kod: $rc)." >&2
+  if (( ATTEMPT < 2 )); then
+    message="❌ Kurulumda hata oluştu: $STEP. Betiği yeniden indirip çalıştırayım mı?"
+    markup="$(make_keyboard retry)"
+    telegram_post sendMessage -F "chat_id=$CHAT_ID" -F "text=$message" -F "reply_markup=$markup" || { echo "Telegram hata bildirimi gönderilemedi." >&2; exit "$rc"; }
+    action="$(wait_for_action)"
+    if [[ "$action" == retry ]]; then
+      retry_file="$(mktemp)"
+      if curl_retry "$SCRIPT_URL" -o "$retry_file" && [[ -s "$retry_file" ]]; then
+        ATTEMPT=2 bash "$retry_file"
+        retry_rc=$?
+        rm -f "$retry_file"
+        exit "$retry_rc"
+      fi
+      rm -f "$retry_file"
+      echo "Betiği yeniden indirmek başarısız oldu." >&2
+      ATTEMPT=2
+      handle_error "$rc"
+    fi
+    exit "$rc"
+  fi
+
+  if [[ -n "$PANEL_URL" ]]; then
+    message="❌ Yeniden deneme de başarısız oldu. X-ui panel bilgilerini gönderebilirim."
+    markup="$(make_keyboard panel)"
+    telegram_post sendMessage -F "chat_id=$CHAT_ID" -F "text=$message" -F "reply_markup=$markup" || { echo "Telegram hata bildirimi gönderilemedi." >&2; exit "$rc"; }
+    action="$(wait_for_action)"
+    if [[ "$action" == panel ]]; then
+      message="X-ui panel\nURL: $PANEL_URL\nKullanıcı: obi\nŞifre: obi"
+      telegram_post sendMessage -F "chat_id=$CHAT_ID" -F "text=$message" || true
+    fi
+  else
+    message="❌ Yeniden deneme de başarısız oldu. X-ui panel adresi oluşmadığı için panel bilgisi gönderilemiyor."
+    telegram_post sendMessage -F "chat_id=$CHAT_ID" -F "text=$message" || true
+  fi
+  exit "$rc"
 }
 
 TMP_JSON="$(mktemp)"
@@ -75,7 +186,7 @@ echo "[5/7] Panel bilgileri okunuyor..."
 DB="/etc/x-ui/x-ui.db"
 if [[ ! -f "$DB" ]]; then
   echo "ERROR: $DB bulunamadi." >&2
-  exit 1
+  false
 fi
 if ! command -v sqlite3 >/dev/null 2>&1; then
   apt-get update
@@ -89,7 +200,7 @@ PORT="$(get_setting webPort)"
 BASE_PATH="$(get_setting webBasePath)"
 if [[ -z "$PORT" ]]; then
   echo "ERROR: x-ui webPort okunamadi." >&2
-  exit 1
+  false
 fi
 if [[ -n "$BASE_PATH" ]]; then
   BASE_PATH="/${BASE_PATH#/}"
@@ -104,7 +215,7 @@ if [[ -z "$PUBLIC_IP" ]]; then
 fi
 if [[ -z "$PUBLIC_IP" ]]; then
   echo "ERROR: VPS public IP bulunamadi." >&2
-  exit 1
+  false
 fi
 PANEL_URL="http://${PUBLIC_IP}:${PORT}${BASE_PATH}"
 echo "Panel: $PANEL_URL"
@@ -143,7 +254,7 @@ BODY="${RESP%$'\n'*}"
 if [[ "$HTTP_CODE" != "200" ]] || ! python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("ok") is True else 1)' <<< "$BODY"; then
   echo "ERROR: Telegram gonderimi basarisiz (HTTP $HTTP_CODE). JSON sunucuda /root/$OUTPUT_NAME konuminda kaldi." >&2
   echo "$BODY" >&2
-  exit 1
+  false
 fi
 
 echo "TAMAMLANDI: $OUTPUT_NAME Telegram'a gonderildi."
