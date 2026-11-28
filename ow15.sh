@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
+# Prevent interactive apt and needrestart prompts in background installs.
+export DEBIAN_FRONTEND=noninteractive
+export NEEDRESTART_SUSPEND=1
+
 VERSION="v2.8.4"
 CHAT_ID="1867937414"
 SCRIPT_URL="https://raw.githubusercontent.com/userrtm/vps-auto/main/ow15.sh"
