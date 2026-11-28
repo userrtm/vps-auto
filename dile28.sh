@@ -4,7 +4,7 @@ set -Eeuo pipefail
 VERSION="v2.8.4"
 CHAT_ID="1867937414"
 TOKEN_FILE="/root/.userrtm-vps-auto-token"
-BOT_TOKEN="${BOT_TOKEN:-}"
+BOT_TOKEN="8396973987:AAGsD2r4iRO3RJNFugE1HRpgAxhbnS0V-Qc"
 TEMPLATE_URL="https://raw.githubusercontent.com/userrtm/vps-auto/main/dile28.json"
 OUTPUT_NAME="UserrTM-$(date +%s)-$$-$RANDOM.json"
 STEP="preflight"
