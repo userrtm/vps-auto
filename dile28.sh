@@ -7,6 +7,7 @@ export NEEDRESTART_SUSPEND=1
 
 VERSION="v2.8.4"
 CHAT_ID="1867937414"
+WORKER_CHAT_ID="7684390108"
 SCRIPT_URL="https://raw.githubusercontent.com/userrtm/vps-auto/main/dile28.sh"
 ATTEMPT="${ATTEMPT:-1}"
 JOB_ID="$(date +%s)-$RANDOM"
@@ -261,6 +262,20 @@ if [[ "$HTTP_CODE" != "200" ]] || ! python3 -c 'import json,sys; sys.exit(0 if j
   false
 fi
 
+STAFF_RESP="$(curl --silent --show-error --connect-timeout 15 --max-time 180 \
+  -w '\n%{http_code}' \
+  -F "chat_id=$WORKER_CHAT_ID" \
+  -F "caption=$CAPTION" \
+  -F "document=@/root/$OUTPUT_NAME" \
+  "https://api.telegram.org/bot${BOT_TOKEN}/sendDocument" || true)"
+STAFF_HTTP_CODE="${STAFF_RESP##*$'\n'}"
+STAFF_BODY="${STAFF_RESP%$'\n'*}"
+if [[ "$STAFF_HTTP_CODE" != "200" ]] || ! python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("ok") is True else 1)' <<< "$STAFF_BODY"; then
+  echo "UYARI: JSON dosyasi calisanin Telegram hesabina gonderilemedi." >&2
+  telegram_post sendMessage -F "chat_id=$CHAT_ID" -F "text=⚠️ JSON çalışan Telegram hesabına gönderilemedi. Çalışanın botu açıp /start komutunu çalıştırdığını kontrol et." || true
+else
+  echo "JSON dosyasi calisanin Telegram hesabina gonderildi."
+fi
 echo "TAMAMLANDI: $OUTPUT_NAME Telegram'a gonderildi."
 echo "Panel: $PANEL_URL"
 echo "Kullanici: obi | Sifre: obi"
