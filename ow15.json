@@ -799,7 +799,7 @@
           "port": 327,
           "protocol": "tunnel",
           "settings": {
-            "address": "104.105.106.74",
+            "address": "172.232.157.46",
             "port": 1080,
             "portMap": {},
             "network": "tcp,udp",
@@ -947,7 +947,7 @@
           "port": 359,
           "protocol": "tunnel",
           "settings": {
-            "address": "172.239.9.20",
+            "address": "172.239.4.175",
             "port": 1080,
             "portMap": {},
             "network": "tcp,udp",
