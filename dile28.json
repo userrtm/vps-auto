@@ -873,8 +873,8 @@
           "port": 277,
           "protocol": "tunnel",
           "settings": {
-            "address": "193.57.137.237",
-            "port": 2091,
+            "address": "43.165.2.143",
+            "port": 255,
             "portMap": {},
             "network": "tcp,udp",
             "followRedirect": false
