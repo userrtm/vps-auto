@@ -910,8 +910,8 @@
           "port": 515,
           "protocol": "tunnel",
           "settings": {
-            "address": "43.165.6.163",
-            "port": 2091,
+            "address": "43.165.2.143",
+            "port": 256,
             "portMap": {},
             "network": "tcp,udp",
             "followRedirect": false
