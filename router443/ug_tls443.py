@@ -12,6 +12,7 @@ from pathlib import Path
 import platform
 import re
 import signal
+import shlex
 import shutil
 import socket
 import ssl
@@ -437,7 +438,7 @@ def resolve_entry(domain):
     require(len(hosts) == 1, "Tek A kaydı kullanın. Eski AAAA veya ek A kayıtlarını kaldırın.")
     ip = ipaddress.IPv4Address(hosts.pop())
     require(ip.is_global and not ip.is_multicast, "Genel IPv4 adresi gerekli.")
-    print(f"DNS  {domain} → {ip}  (yeni giriş VPS)")
+    print(f"DNS  {domain} → {ip}  (giriş VPS)")
     return str(ip)
 
 
@@ -459,21 +460,47 @@ def prerequisites(role):
         cmd("apt-get", "install", "-y", "--no-install-recommends", *missing, umask=0o022)
 
 
-def ensure_certificate(domain):
+def automatic_certificate(domain, email, agree_tos):
+    """Reuse a named lineage across IP changes. Return True only for a new leaf."""
+    domain = domain_name(domain)
     name = "ug-tls443-" + domain
     path = LE / name
-    if not path.exists():
-        check_free(80)
-        email = input("Let's Encrypt için e-posta adresiniz: ").strip()
+    renewal = LE.parent / "renewal" / (name + ".conf")
+    leaf, chain = path / "cert.pem", path / "chain.pem"
+    full, key = path / "fullchain.pem", path / "privkey.pem"
+
+    def verify():
+        require(renewal.is_file(), "Certbot yenileme kaydı eksik. Sertifikayı kontrol edin.")
+        current = leaf.read_bytes()
+        require(full.read_bytes().split() == current.split() + chain.read_bytes().split(),
+                "Sertifika zinciri değişti veya eksik. Certbot işlemi bitince tekrar deneyin.")
+        cmd("openssl", "verify", "-purpose", "sslserver", "-verify_hostname", domain,
+            "-untrusted", chain, leaf)
+        ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(full, key, password=b"")
+        require(current == leaf.read_bytes(), "Sertifika değişti. Tekrar deneyin.")
+        return current
+
+    exists = path.is_dir()
+    require(exists == renewal.is_file(), "Certbot kayıtları eksik. Mevcut dosyalar korunuyor.")
+    old = leaf.read_bytes() if exists else None
+    if not exists:
+        email = (email or input("Let's Encrypt için e-posta adresiniz: ")).strip()
         require(re.fullmatch(r"[^\s@-][^\s@]*@[^\s@]+\.[^\s@]+", email), "E-posta geçersiz.")
+        check_free(80)
         print("Alan adı sertifika şeffaflık kayıtlarına girer. Koşullar https://letsencrypt.org/repository/")
-        say_yes("Let's Encrypt koşullarını kabul edip sertifika almak istiyor musunuz?")
+        if not agree_tos:
+            say_yes("Let's Encrypt koşullarını kabul edip sertifika almak istiyor musunuz?")
         cmd("/usr/bin/certbot", "certonly", "--standalone", "--preferred-challenges", "http",
-            "--non-interactive", "--agree-tos", "--email", email, "--cert-name", name, "-d", domain)
-    cmd("openssl", "verify", "-purpose", "sslserver", "-verify_hostname", domain,
-        "-untrusted", path / "chain.pem", path / "cert.pem")
-    ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(path / "fullchain.pem", path / "privkey.pem")
+            "--non-interactive", "--agree-tos", "--email", email, "--keep-until-expiring",
+            "--cert-name", name, "-d", domain)
+    elif subprocess.run(["openssl", "x509", "-in", leaf, "-noout", "-checkend", "2592000"],
+                        stdout=subprocess.DEVNULL).returncode:
+        # Certbot decides whether renewal is due and serializes access with its own locks.
+        cmd("/usr/bin/certbot", "renew", "--cert-name", name, "--non-interactive")
+    current = verify()
     cmd("systemctl", "enable", "--now", "certbot.timer")
+    print("Sertifika alındı veya yenilendi." if old != current else "Geçerli sertifika korundu.")
+    return old != current
 
 
 def verified_tunnel(domain, ip):
@@ -575,7 +602,7 @@ fi
 """
 
 
-def install(role, port, native=False):
+def install(role, port, native=False, setup=None):
     require(not any(os.path.lexists(p) for p in (ROOT, UNIT, BIN, MANAGER, HOOK)),
             "Kurulum yolu dolu. 'ug-tls443 status' ile kontrol edin. Üzerine yazılmadı.")
     query = subprocess.run(["systemctl", "show", "-p", "LoadState", "--value", SERVICE],
@@ -599,16 +626,27 @@ def install(role, port, native=False):
             check_free(VPN_PORT, udp=native)
             check_free(TLS_PORT)
             check_free(BRIDGE, udp=True)
+            if setup:
+                args, requested, address = setup
+                confirm_address(address)
+                code = args.pair or input("Node'dan aldığınız UG443 satırı: ").strip()
+                require(code.startswith(f"UG443:{requested}:443:"), "Node kodu farklı bir alan adına ait.")
+            else:
+                code = input("Node'dan aldığınız UG443 satırı: ").strip()
             prerequisites(role)
-            domain, port = unpack_code(input("Node'dan aldığınız UG443 satırı: "), work)
+            domain, port = unpack_code(code, work)
             entry_ip = resolve_entry(domain)
-            allowed = ipaddress.IPv4Address(input("Node VPS'nin genel çıkış IPv4 adresi: ").strip())
+            if setup:
+                require(entry_ip == address, "Kurulum sırasında DNS değişti. Tekrar deneyin.")
+            allowed = ipaddress.IPv4Address((args.node_ip if setup else None) or
+                                           input("Node VPS'nin genel çıkış IPv4 adresi: ").strip())
             require(allowed.is_global and not allowed.is_multicast and str(allowed) != entry_ip,
                     "Node ve giriş farklı genel IPv4 adresleri kullanmalı.")
             print(output("openssl", "x509", "-in", work / "ca.pem", "-noout", "-fingerprint", "-sha256"))
             front = "standart Shadowsocks TCP/UDP" if native else "GOST Relay + TLS"
             print(f"Node {allowed} → {domain}:{TLS_PORT}/TCP (mTLS). Müşteri {front} → {domain}:{port}.")
-            say_yes("DNS bu VPS'ye mi ait ve SHA-256 parmak izi Node ile aynı mı?")
+            if not setup or not args.pair:
+                say_yes("DNS bu VPS'ye mi ait ve SHA-256 parmak izi Node ile aynı mı?")
             config = entry_config(CRED, str(allowed), ANY, TLS_PORT, VPN_PORT, BRIDGE)
             if native:
                 config = native_config(config)
@@ -616,13 +654,18 @@ def install(role, port, native=False):
         download_gost(binary)
         with tempfile.TemporaryDirectory(dir=tmp) as test:
             loopback(binary, Path(test), native)
-        if role == "entry":
-            ensure_certificate(domain)
+        if setup:
+            require(resolve_entry(domain) == entry_ip, "DNS değişti. Sertifika talep edilmedi.")
+            automatic_certificate(domain, args.email, args.agree_tos)
+        elif role == "entry":
+            automatic_certificate(domain, None, False)
         state = dict(role=role, domain=domain, port=port, ip=entry_ip)
         if native:
             state["native"] = True
         publish_files(work, state, config)
         print("Yönetim komutu  sudo ug-tls443")
+        if setup:
+            return
         if role == "node":
             print_code(state)
         elif native:
@@ -687,7 +730,14 @@ def publish_files(work, state, config):
 
 
 def remove(state):
-    say_yes("Bu tünel duracak ve yerel tünel anahtarları silinecek. Kaldırılsın mı?")
+    role = state["role"]
+    require(role in ("node", "entry"), "Geçersiz rol.")
+    if role == "node":
+        say_yes("NODE üzerindesiniz. Node anahtarı da silinecek ve yeniden eşleştirme gerekecek. Kaldırılsın mı?")
+        disable_follow()
+        (ROOT / "pending-ip.json").unlink(missing_ok=True)
+    else:
+        say_yes(f"{state['domain']} için yalnız bu VPS'deki giriş kaldırılsın mı? Certbot kayıtları kalır.")
     cmd("systemctl", "disable", "--now", SERVICE)
     if state["role"] == "entry":
         HOOK.unlink(missing_ok=True)
@@ -744,7 +794,7 @@ def native_files(old):
     require(old["unit"] == unit_text("entry", domain, VPN_PORT).encode(),
             "Servis ayarları değiştirilmiş. Dosyalara dokunulmadı.")
     manager = Path(__file__).read_bytes()
-    require(hashlib.sha256(old["manager"]).hexdigest() == LEGACY_SHA256 or old["manager"] == manager,
+    require(hashlib.sha256(old["manager"]).hexdigest() in (LEGACY_SHA256, PREVIOUS_SHA256) or old["manager"] == manager,
             "Kurulu yönetici sürümü tanınmadı. Dosyalara dokunulmadı.")
     return {"config": json.dumps(native_config(config), indent=2).encode(),
             "unit": unit_text("entry", domain, VPN_PORT, native=True).encode(),
@@ -778,6 +828,10 @@ def switch_entry(rollback=False):
         saved = json.loads(backup.read_bytes())
         old = {k: base64.b64decode(saved[k], validate=True) for k in paths}
         new = native_files(old)
+        if state.get("native") and json.loads(new["state"])["ip"] != state["ip"]:
+            ip = public_ip(state["ip"])
+            new["state"] = json.dumps({**json.loads(new["state"]), "ip": ip}).encode()
+            old["state"] = json.dumps({**json.loads(old["state"]), "ip": ip}).encode()
         require(all(current[k] in (old[k], new[k]) for k in paths),
                 "Geçişten sonra yerel değişiklik yapılmış. Yedek korunuyor, üzerine yazılmadı.")
         print("Önceki GOST TLS girişine dönülüyor…", flush=True)
@@ -828,12 +882,316 @@ def interrupted(signum, frame):
     raise KeyboardInterrupt
 
 
+# DNS tracking only runs on the Node. The existing domain and client identity stay fixed.
+PREVIOUS_SHA256 = "9b8d064a169ef37e6ab8f9513c328786f595ff1bd5c65f6d9803173fb03db7b4"
+DNS_SERVICE = "ug-tls443-dns.service"
+DNS_TIMER = "ug-tls443-dns.timer"
+
+
+def check_manager():
+    require(MANAGER.is_file() and not MANAGER.is_symlink() and ROOT.is_dir() and not ROOT.is_symlink(),
+            "Kurulu ug-tls443 yöneticisi bulunamadı.")
+    old = MANAGER.read_bytes()
+    require(hashlib.sha256(old).hexdigest() in (LEGACY_SHA256, PREVIOUS_SHA256)
+            or old == Path(__file__).read_bytes(), "Özel yönetici dosyasının üzerine yazılmadı.")
+    return old
+
+
+def node_ready(ip):
+    pid = output("systemctl", "show", "-p", "MainPID", "--value", SERVICE)
+    if not pid.isdigit() or int(pid) == 0:
+        return False
+    rows = output("ss", "-Hntp", "state", "established", f"dport = :{TLS_PORT}")
+    peers = {f"{ip}:{TLS_PORT}", f"[::ffff:{ip}]:{TLS_PORT}"}
+    return sum(f"pid={pid}," in row and bool(set(row.split()) & peers)
+               for row in rows.splitlines()) >= 2
+
+
+def node_settings(domain, ip):
+    return node_config(CRED, domain, ip, TLS_PORT, LOCAL, BRIDGE, TARGET)
+
+
+def node_state():
+    state = json.loads((ROOT / "state.json").read_bytes())
+    require(state.get("role") == "node" and state.get("port") == VPN_PORT,
+            "Bu işlem yalnızca mevcut Marzban Node üzerinde çalışır.")
+    require(domain_name(state["domain"]) == state["domain"], "Alan adı geçersiz.")
+    ipaddress.IPv4Address(state["ip"])
+    return state
+
+
+def recover_target(state):
+    # A power loss between the two replacements leaves the state file as the commit point.
+    journal = ROOT / "pending-ip.json"
+    if not journal.exists():
+        return
+    pending = json.loads(journal.read_bytes())
+    domain, saved = state["domain"], state["ip"]
+    require(domain == pending["domain"] and saved in (pending["old"], pending["new"]),
+            "Yarım kalmış işlemin alan adı veya adresi uyuşmuyor.")
+    path = ROOT / "config.json"
+    variants = [node_settings(domain, str(ipaddress.IPv4Address(pending[k]))) for k in ("old", "new")]
+    require(json.loads(path.read_bytes()) in variants, "Yerel Node değişikliği bulundu.")
+    atomic_write(path, json.dumps(node_settings(domain, saved), indent=2).encode(), 0o600)
+    if service_active():
+        cmd("systemctl", "restart", SERVICE, timeout=50)
+    journal.unlink()
+
+
+def retarget_node(state, ip, allow_start=False):
+    """Check the new endpoint before interrupting the existing connection."""
+    require(state["role"] == "node" and state == node_state(), "Node durumu değişmiş.")
+    domain, old_ip = state["domain"], state["ip"]
+    ip = str(ipaddress.IPv4Address(ip))
+    recover_target(state)
+    if ip == old_ip:
+        return False
+    path = ROOT / "config.json"
+    old = path.read_bytes()
+    require(json.loads(old) == node_settings(domain, old_ip), "Node ayarları özelleştirilmiş, değiştirilmedi.")
+    was_running = service_active()
+    require(was_running or allow_start, "Node servisi kapalı, otomatik geçiş yapılmadı.")
+    check_target()
+    verified_tunnel(domain, ip)
+    statefile, journal = ROOT / "state.json", ROOT / "pending-ip.json"
+    original = statefile.read_bytes()
+    change = {"domain": domain, "old": old_ip, "new": ip}
+    atomic_write(journal, json.dumps(change).encode(), 0o600)
+    try:
+        atomic_write(path, json.dumps(node_settings(domain, ip), indent=2).encode(), 0o600)
+        cmd("systemctl", "restart", SERVICE, timeout=50)
+        deadline = time.monotonic() + 30
+        while not node_ready(ip):
+            require(time.monotonic() < deadline, "Yeni IP'de iki tünel açılamadı.")
+            time.sleep(0.5)
+        time.sleep(0.6)
+        require(node_ready(ip), "Yeni bağlantı kalıcı olmadı.")
+        atomic_write(statefile, json.dumps({**state, "ip": ip}).encode(), 0o600)
+        journal.unlink()
+    except BaseException:
+        report("Yeni IP kullanılamadı, önceki Node ayarları geri yükleniyor.", file=sys.stderr)
+        atomic_write(path, old, 0o600)
+        atomic_write(statefile, original, 0o600)
+        cmd("systemctl", "restart" if was_running else "stop", SERVICE, timeout=50)
+        journal.unlink(missing_ok=True)
+        raise
+    report(f"Node bağlantısı taşındı  {domain}  {old_ip} → {ip}:{TLS_PORT} mTLS")
+    return True
+
+
+def sync_node():
+    state = node_state()
+    if not service_active():
+        return
+    recover_target(state)
+    with contextlib.redirect_stdout(None):
+        target = resolve_entry(state["domain"])
+    if target != state["ip"]:
+        retarget_node(state, target)
+
+
+def dns_units():
+    service = f"""[Unit]
+Description=UserrTM Node verified DNS update
+After=network-online.target
+ConditionPathExists={ROOT}/follow.json
+
+[Service]
+Type=oneshot
+ExecStart={MANAGER} sync
+TimeoutStartSec=210
+UMask=0077
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectSystem=full
+ReadWritePaths={ROOT}
+"""
+    timer = f"""[Unit]
+Description=UserrTM Node DNS timer
+
+[Timer]
+OnActiveSec=12s
+OnUnitInactiveSec=30s
+AccuracySec=3s
+Unit={DNS_SERVICE}
+
+[Install]
+WantedBy=timers.target
+"""
+    return {UNIT.parent / DNS_SERVICE: service.encode(), UNIT.parent / DNS_TIMER: timer.encode()}
+
+
+def public_ip(value):
+    ip = ipaddress.IPv4Address(value)
+    require(ip.is_global and not ip.is_multicast, "Genel IPv4 adresi gerekli.")
+    return str(ip)
+
+
+def show_install_command():
+    state = node_state()
+    settings = json.loads((ROOT / "follow.json").read_bytes())
+    ref = settings["ref"]
+    require(re.fullmatch(r"[a-f0-9]{40}|router-mtls", ref), "GitHub sürümü hatalı.")
+    url = f"https://raw.githubusercontent.com/userrtm/vps-auto/{ref}/router443/ug_tls443.py"
+    digest = hashlib.sha256(MANAGER.read_bytes()).hexdigest()
+    code = pairing_code(ROOT, state["domain"], VPN_PORT)
+    args = ["sudo", "/usr/bin/python3", "-I", "ug443.py", "setup", "--email", settings["email"],
+            "--node-ip", public_ip(settings["node_ip"]), "--pair", code]
+    if settings.get("agree_tos"):
+        args.append("--agree-tos")
+    report("Yeni giriş VPS'sinde aşağıdaki satırın tamamını çalıştırın. Node özel anahtarı içermez.")
+    report("cd ~ && curl -fsSL " + url + " -o ug443.py && echo '" + digest +
+           "  ug443.py' | sha256sum -c - && " + shlex.join(args))
+
+
+def enable_follow(args):
+    state = node_state()
+    old = check_manager()
+    recover_target(state)
+    require(json.loads((ROOT / "config.json").read_bytes()) == node_settings(state["domain"], state["ip"]),
+            "Özel Node yapılandırması korunuyor.")
+    require(service_active(), "Önce Node servisini başlatın. Kapalı servis otomatik açılmaz.")
+    pairing_code(ROOT, state["domain"], VPN_PORT)  # Validate the local CA before installing the timer.
+    file = ROOT / "follow.json"
+    last = file.read_bytes() if file.exists() else None
+    known = json.loads(last) if last else {}
+    email = (args.email or known.get("email") or input("Let's Encrypt e-postası: ")).strip()
+    require(re.fullmatch(r"[^\s@-][^\s@]*@[^\s@]+\.[^\s@]+", email), "E-posta geçersiz.")
+    ip = public_ip(args.node_ip or known.get("node_ip") or input("Node genel IPv4 adresi: ").strip())
+    ref = args.ref or known.get("ref", "router-mtls")
+    require(re.fullmatch(r"[a-f0-9]{40}|router-mtls", ref), "GitHub sürümü hatalı.")
+    settings = dict(email=email, node_ip=ip, ref=ref, agree_tos=bool(args.agree_tos))
+    units = dns_units()
+    for path, data in units.items():
+        require(not os.path.lexists(path) or (last and not path.is_symlink() and path.read_bytes() == data),
+                f"{path} zaten var. Başka servise dokunulmadı.")
+    created = []
+    try:
+        for path, data in units.items():
+            if not path.exists():
+                atomic_write(path, data, 0o644)
+                created.append(path)
+        atomic_write(file, json.dumps(settings).encode(), 0o600)
+        atomic_write(MANAGER, Path(__file__).read_bytes(), 0o755)
+        cmd("systemctl", "daemon-reload")
+        cmd("systemctl", "enable", "--now", DNS_TIMER)
+        cmd("systemctl", "is-active", "--quiet", DNS_TIMER)
+    except BaseException:
+        if not last:
+            subprocess.run(["systemctl", "disable", "--now", DNS_TIMER], check=False)
+        atomic_write(MANAGER, old, 0o755)
+        if last:
+            atomic_write(file, last, 0o600)
+        else:
+            file.unlink(missing_ok=True)
+        for path in created:
+            path.unlink(missing_ok=True)
+        subprocess.run(["systemctl", "daemon-reload"], check=False)
+        raise
+    report(f"DNS takibi açık  {state['domain']}  •  Yaklaşık her 30 saniyede kontrol edilir.")
+    show_install_command()
+
+
+def disable_follow():
+    settings = ROOT / "follow.json"
+    if not settings.exists():
+        return
+    units = dns_units()
+    for path, data in units.items():
+        require(not path.exists() or path.read_bytes() == data, f"Özel dosya korunuyor  {path}")
+    if (UNIT.parent / DNS_TIMER).exists():
+        cmd("systemctl", "disable", "--now", DNS_TIMER)
+    for path in units:
+        path.unlink(missing_ok=True)
+    settings.unlink()
+    cmd("systemctl", "daemon-reload")
+    report("DNS takibi kaldırıldı. Node tüneli mevcut IP'de bırakıldı.")
+
+
+
+def confirm_address(ip):
+    # Avoid an ACME request against a stale address. Allow genuine 1:1 NAT.
+    local = set()
+    if shutil.which("ip"):
+        links = json.loads(output("ip", "-j", "-4", "address", "show"))
+        local = {item["local"] for link in links for item in link.get("addr_info", [])}
+    if ip not in local:
+        say_yes(f"{ip} yerel arayüzlerde görünmüyor. Sağlayıcıda bu VPS'nin NAT adresi olduğunu doğruladınız mı?")
+
+
+def wait_for_entry(state):
+    report("Giriş 443 TCP/UDP ve 8443/mTLS hazır. Node bağlantısı bekleniyor…")
+    if show_status(state, wait=65):
+        report(f"BAĞLANDI  {state['domain']}:443  •  Standart Shadowsocks TCP/UDP")
+        return True
+    report("Giriş kurulu. Node bağlantısı henüz doğrulanmadı. DNS önbelleği ve 8443/TCP iznini kontrol edin.")
+    report("Node kontrolü  sudo ug-tls443 sync   |   Giriş kontrolü  sudo ug-tls443 status")
+    return False
+
+
+def refresh_entry(args, domain, ip):
+    """Refresh a matching native installation without touching its private keys."""
+    statefile = ROOT / "state.json"
+    state = json.loads(statefile.read_bytes())
+    require(state.get("role") == "entry" and state.get("native") is True and state["port"] == VPN_PORT,
+            "Yalnız standart 443 girişini güncelleyebilirsiniz. Node dosyaları değiştirilmedi.")
+    require(state["domain"] == domain, "Bu makinede başka bir alan adı kurulu. Dosyalar korundu.")
+    old = check_manager()
+    if args.pair:
+        require(args.pair == pairing_code(ROOT, domain, VPN_PORT), "Giriş farklı bir Node ile eşleşmiş.")
+    cfg = json.loads((ROOT / "config.json").read_bytes())
+    allowed = str(ipaddress.IPv4Interface(cfg["admissions"][0]["matchers"][0]).ip)
+    require(not args.node_ip or public_ip(args.node_ip) == allowed, "Kayıtlı Node IP farklı.")
+    require(cfg == native_config(entry_config(CRED, allowed, ANY, TLS_PORT, VPN_PORT, BRIDGE))
+            and UNIT.read_text() == unit_text("entry", domain, VPN_PORT, native=True)
+            and HOOK.read_text() == hook_text(domain), "Özel giriş ayarları korunuyor. Güncelleme durdu.")
+    confirm_address(ip)
+    prerequisites("entry")
+    changed = automatic_certificate(domain, args.email, args.agree_tos)
+    manager = Path(__file__).read_bytes()
+    if old != manager:
+        atomic_write(MANAGER, manager, 0o755)
+    if ip != state["ip"]:
+        state = {**state, "ip": ip}
+        atomic_write(statefile, json.dumps(state).encode(), 0o600)
+    if not service_active():
+        cmd("systemctl", "enable", "--now", SERVICE)
+    else:
+        # Also repair a previous renewal whose deploy hook failed to reload GOST.
+        served = CRED / "server.pem"
+        current = LE / ("ug-tls443-" + domain) / "fullchain.pem"
+        if (served.is_file() and served.read_bytes() != current.read_bytes()) or (changed and not served.is_file()):
+            cmd("systemctl", "restart", SERVICE, timeout=50)
+    return wait_for_entry(state)
+
+
+def setup_entry(args):
+    # Ask for the domain first, before package installation or any service changes.
+    domain = domain_name(input("Giriş VPS alan adı: "))
+    if args.pair:
+        require(args.pair.startswith(f"UG443:{domain}:443:"), "Bu alan adı Node eşleştirmesiyle uyuşmuyor.")
+    ip = resolve_entry(domain)
+    if (ROOT / "state.json").exists():
+        return refresh_entry(args, domain, ip)
+    if args.node_ip:
+        require(public_ip(args.node_ip) != ip, "Node ile giriş VPS farklı olmalı.")
+    install("entry", VPN_PORT, native=True, setup=(args, domain, ip))
+    return wait_for_entry(json.loads((ROOT / "state.json").read_bytes()))
+
+
 def manage(action):
     require((ROOT / "state.json").is_file(), "Önce 'node' veya 'entry' kurulumu yapın.")
     state = json.loads((ROOT / "state.json").read_text())
-    if action == "code":
+    if action == "remove-entry":
+        require(state.get("role") == "entry", "Bu işlem yalnız giriş VPS içindir. Node korunuyor.")
+        remove(state)
+    elif action == "code":
         print_code(state)
     elif action == "status":
+        if state["role"] == "node" and (ROOT / "follow.json").is_file():
+            report(f"Node hedefi  {state['ip']}  |  DNS takibi  " +
+                   output("systemctl", "show", "-p", "ActiveState", "--value", DNS_TIMER))
         return show_status(state)
     elif action == "logs":
         cmd("journalctl", "--no-pager", "-u", SERVICE, "-n", "40")
@@ -844,8 +1202,14 @@ def manage(action):
         print("Tünel durduruldu, otomatik başlangıç kapatıldı.")
     elif action in ("connect", "start", "restart"):
         if state["role"] == "node":
+            recover_target(state)
             check_target()
-            require(resolve_entry(state["domain"]) == state["ip"], "DNS değişmiş. Eşleştirmeyi kontrol edin.")
+            target = resolve_entry(state["domain"])
+            if target != state["ip"]:
+                require((ROOT / "follow.json").is_file(), "DNS değişmiş. Node üzerinde 'follow' ile takibi açın.")
+                retarget_node(state, target, allow_start=True)
+                cmd("systemctl", "enable", SERVICE)
+                return show_status(node_state(), wait=12)
             verified_tunnel(state["domain"], state["ip"])
         cmd("systemctl", "enable", SERVICE)
         cmd("systemctl", "restart" if action == "restart" else "start", SERVICE)
@@ -880,9 +1244,15 @@ def main():
     os.umask(0o077)
     os.environ["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
     options = ["node", "entry-native", "connect", "code", "status", "logs", "start", "restart",
-               "stop", "test", "remove", "client", "native", "rollback", "entry"]
+               "stop", "test", "remove", "client", "native", "rollback", "entry",
+               "follow", "command", "sync", "unfollow", "remove-entry", "setup"]
     parser = argparse.ArgumentParser(description="UserrTM Router • GOST mTLS • TCP/UDP")
     parser.add_argument("action", choices=options, nargs="?")
+    parser.add_argument("--email", help="Let's Encrypt iletişim adresi")
+    parser.add_argument("--node-ip", help="Node genel çıkış IPv4 adresi")
+    parser.add_argument("--pair", help="Sadece Node tarafından oluşturulan UG443 satırı")
+    parser.add_argument("--ref", help="Kurulum komutunda kullanılacak GitHub commit kimliği")
+    parser.add_argument("--agree-tos", action="store_true", help="Let's Encrypt koşullarını kabul et")
     args = parser.parse_args()
     action = args.action
     if action is None:
@@ -891,7 +1261,9 @@ def main():
               "4  Eşleştirme kodu   5  Durum           6  Son kayıtlar\n"
               "7  Başlat            8  Yeniden başlat  9  Durdur\n"
               "10 Yerel test        11 Kaldır          12 Eski GOST istemci JSON\n"
-              "13 SS 443'e geçir    14 Geri dön        15 Eski GOST TLS giriş kur\n0  Çıkış")
+              "13 SS 443'e geçir    14 Geri dön        15 Eski GOST TLS giriş kur\n"
+              "16 DNS takip et      17 Giriş komutu    18 IP kontrolü\n"
+              "19 Takibi kaldır     20 Girişi kaldır   21 Girişi kur/güncelle\n0  Çıkış")
         choice = input("Seçim: ").strip()
         if choice == "0":
             return 0
@@ -918,13 +1290,29 @@ def main():
     require(Path("/run/systemd/system").is_dir() and Path("/etc/debian_version").exists(),
             "systemd çalışan Ubuntu 22.04/24.04 veya Debian 12+ VPS kullanın.")
     with open("/run/ug-tls443-install.lock", "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if action in ("native", "rollback"):
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if action == "sync":
+                return 0
+            raise RuntimeError("Başka bir ug-tls443 işlemi sürüyor. Bitince tekrar deneyin.")
+        if action in ("native", "rollback", "follow", "sync", "connect", "start", "restart"):
             for sig in (signal.SIGHUP, signal.SIGTERM):
                 signal.signal(sig, interrupted)
+        if action in ("native", "rollback"):
             return 0 if switch_entry(rollback=(action == "rollback")) else 1
-        if action == "entry-native":
-            install("entry", VPN_PORT, native=True)
+        if action in ("entry-native", "setup"):
+            return 0 if setup_entry(args) else 1
+        elif action == "follow":
+            enable_follow(args)
+        elif action == "command":
+            show_install_command()
+        elif action == "sync":
+            require((ROOT / "follow.json").is_file(), "DNS takibi etkin değil.")
+            sync_node()
+        elif action == "unfollow":
+            node_state()
+            disable_follow()
         elif action in ("node", "entry"):
             install(action, VPN_PORT)
         elif not manage(action):

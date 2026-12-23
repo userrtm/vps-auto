@@ -9,14 +9,46 @@ Bu sürümde müşteri mevcut Marzban `ss://` profiliyle giriş VPS'sinin alan a
 | Node → giriş VPS | Node'un başlattığı ters tünel, 8443/TCP, karşılıklı TLS 1.3 ve Node IP kısıtlaması |
 | Node içi | Marzban Shadowsocks, 127.0.0.1:1194, kullanıcı doğrulaması ve internet çıkışı |
 
-## Mevcut GOST TLS girişini güncelleme
+## Aynı alan adını yeni bir giriş IP'sine taşıma
+
+Çalışan bir Node ile başlayın. Yeni sürümü **bir kez Node üzerinde** kurun. Aşağıdaki ilk komut bloğuyla yöneticiyi indirin. Takibi etkinleştirirken örnek e-posta adresini kendi adresinizle, örnek IP'yi Node'un genel çıkış IPv4 adresiyle değiştirin. `--agree-tos` seçeneği yeni sertifika alınırken [Let's Encrypt koşullarını](https://letsencrypt.org/repository/) kabul eder. Bu seçeneği çıkarırsanız yeni girişte onay sorulur.
+
+```bash
+cd ~ &&
+curl -fsSL https://raw.githubusercontent.com/userrtm/vps-auto/router-mtls/router443/ug_tls443.py -o ug443.py &&
+echo 'e679f02ffb4f2e322f6af63efdd1cadb094218ddf187637ecf31493371d649e2  ug443.py' | sha256sum -c -
+```
+
+```bash
+sudo /usr/bin/python3 -I ~/ug443.py follow --node-ip NODE_GENEL_IPV4 --email admin@example.org --agree-tos
+```
+
+Node, `cd ~ && curl` ile başlayan bir **giriş kurulum komutu** üretir. Tekrar görmek için `sudo ug-tls443 command` çalıştırın. Bu komut yalnızca size aittir. E-posta, Node IP'si ve genel eşleştirme sertifikası içerir. Node özel anahtarı ve müşteri parolaları taşınmaz. Node'daki `follow.json` yalnız root tarafından okunabilir. Komutu paylaşmayın. Sabit bir sürüm kullanmak için indirme adresindeki dal yerine tam commit kimliğini koyun ve `follow` komutuna aynı kimlikle `--ref COMMIT_KIMLIGI` ekleyin. Dal güncellenirse eski komutun SHA-256 denetimi değişen dosyayı reddeder.
+
+1. DNS yönetiminizde **mevcut alan adının** tek A kaydını giriş VPS'sinin yeni IP'sine yönlendirin. DNS otomatik değiştirilmez. DNS önbelleklerinin güncellenmesini bekleyin.
+2. **Yeni VPS'ye taşındıysanız** Node'un ürettiği komutu yeni giriş VPS'sine yapıştırın. Script ilk olarak alan adını sorar. Yalnız ana bilgisayar adını girin. NAT arkasında IP teyidi gerekebilir. Eşleştirmeyle uyuşmayan alan adı reddedilir. Kurulum portları, sertifikayı, Node IP iznini ve GOST servisini denetler. Yeni makinede HTTP-01 ile sertifika alır ve Certbot yenileme zamanlayıcısını açar.
+3. **Yalnız aynı VPS'nin IP'si değiştiyse** servisin tüm arayüzleri dinlemesi sayesinde geçerli sertifika kullanılmaya devam eder. Üretilen komutu o VPS'de yeniden çalıştırmak kayıtlı IP'yi ve yönetici dosyasını günceller. Geçerli sertifika gereksiz yere yeniden alınmaz. Süresi yaklaştığında Certbot yenileme kararını verir.
+4. Node yaklaşık 30 saniyede bir DNS'i kontrol eder. Yeni hedefte alan adı ve karşılıklı TLS doğrulanmadan çalışan tüneli kesmez. Geçişte kısa bağlantı kesintisi olabilir. İki bağlantı yeni IP'de doğrulanamazsa önceki ayarları yüklemeyi dener. Kapatılmış Node servisi kendiliğinden açılmaz. DNS önbelleği nedeniyle işlem daha uzun sürebilir.
+5. Girişte `sudo ug-tls443 status` çalıştırın, ardından gerçek bir müşteri profiliyle IP ve internet erişimini deneyin. Doğrulama bitene dek eski VPS'yi tutun. Eski VPS'ye dönmek için DNS'i geri alın ve o VPS'deki girişin çalıştığını doğrulayın. Aynı anda tek giriş IP'si kullanılır.
+
+| İşlem | Komut |
+| --- | --- |
+| Node'da giriş komutunu göster | `sudo ug-tls443 command` |
+| Node'da hemen DNS ve gerekirse bağlantı kontrolü | `sudo ug-tls443 sync` |
+| Node'da son DNS kayıtları | `sudo journalctl -u ug-tls443-dns.service -n 25 --no-pager` |
+| Node'da yalnız DNS takibini kaldır | `sudo ug-tls443 unfollow` |
+| Güncel giriş VPS'sinde yalnız giriş servisini kaldır | `sudo ug-tls443 remove-entry` |
+
+`remove-entry` onay ister. Giriş servisini, yerel GOST ikilisini, ayarları, geçiş yedeğini, ug-tls443 yöneticisini ve ilgili yenileme kancasını kaldırır. Certbot kayıtları, sertifikalar, paylaşılan paketler ve indirilen kurulum dosyası korunur. İndirdiğiniz kopyayı ayrıca `rm -i -- ~/ug443.py` ile silebilirsiniz. Eski sürüm yüklü bir girişte yeni komutu önce kurun veya yalnız giriş VPS'sinde olduğunuzu doğrulayıp `sudo ug-tls443 remove` kullanın. **Node'daki remove işlemi özel anahtarı da siler.** IP taşıma sırasında bunu kullanmayın.
+
+## Eski GOST TLS girişini standart Shadowsocks moduna geçirme
 
 [Önceki sürüm](https://github.com/userrtm/vps-auto/tree/fc4155eddeb94641075126a8ec80ddd0d5fa3e04/router443) ile kurulan ve Node'a bağlı olan **giriş VPS'sinde** çalıştırın. Node'a komut vermeniz veya yeni bir eşleştirme yapmanız gerekmez. Giriş servisi yeniden başlatılırken açık bağlantılar kesilir. Eski GOST istemci profilleri geçişten sonra çalışmaz.
 
 ```bash
 cd ~ &&
 curl -fsSL https://raw.githubusercontent.com/userrtm/vps-auto/router-mtls/router443/ug_tls443.py -o ug_native443.py &&
-echo '9b8d064a169ef37e6ab8f9513c328786f595ff1bd5c65f6d9803173fb03db7b4  ug_native443.py' | sha256sum -c - &&
+echo 'e679f02ffb4f2e322f6af63efdd1cadb094218ddf187637ecf31493371d649e2  ug_native443.py' | sha256sum -c - &&
 sudo /usr/bin/python3 -I ug_native443.py native
 ```
 
@@ -48,11 +80,11 @@ sudo /usr/bin/python3 -I check_exit.py 192.0.2.19
 
 ## Sıfırdan kurulum
 
-Çalışan giriş için üstteki geçiş komutunu kullanın. Yeni kurulumlarda Ubuntu 22.04+ veya Debian 12+, systemd 249+, Python 3.10+ ve amd64/arm64 gerekir. Yukarıdaki ilk komut bloğunun indirme ve SHA-256 doğrulama adımlarını iki VPS'de de uygulayın. Son satırdaki `native` yerine aşağıdaki ilgili işlemi kullanın.
+Bu bölüm henüz Node ve giriş kurulmamış bir sistem içindir. Yeni kurulumlarda Ubuntu 22.04+ veya Debian 12+, systemd 249+, Python 3.10+ ve amd64/arm64 gerekir. Yukarıdaki ilk komut bloğunun indirme ve SHA-256 doğrulama adımlarını iki VPS'de de uygulayın.
 
-1. Node üzerinde `sudo /usr/bin/python3 -I ug_native443.py node` çalıştırın. Giriş alan adını doğrulayın. UG443 kodunu ve parmak izini alın. Node'da Shadowsocks 1194 TCP ve UDP üzerinden yerel olarak dinlemelidir.
-2. Girişte `sudo /usr/bin/python3 -I ug_native443.py entry-native` çalıştırın. UG443 kodunu ve Node'un çıkış IPv4 adresini girin. Parmak izlerini karşılaştırın. Let's Encrypt koşullarını kabul ettiğinizde alan adı sertifikası alınır.
-3. Node üzerinde `sudo ug-tls443 connect`, ardından girişte `sudo ug-tls443 status` çalıştırın. Yeni standart kurulumda geçiş yedeği oluşturulmaz. Eski GOST TLS modeliyle yeni kurulum isteyenler için ayrı `entry` işlemi korunmuştur.
+1. Node üzerinde `sudo /usr/bin/python3 -I ~/ug443.py node` çalıştırın. Giriş alan adını doğrulayın. UG443 kodunu ve parmak izini alın. Node'da Shadowsocks 1194 TCP ve UDP üzerinden yerel olarak dinlemelidir.
+2. Girişte `sudo /usr/bin/python3 -I ~/ug443.py entry-native` çalıştırın. Önce alan adını, ardından UG443 kodunu ve Node'un çıkış IPv4 adresini girin. Parmak izlerini karşılaştırın. Let's Encrypt koşullarını kabul ettiğinizde alan adı sertifikası alınır.
+3. Giriş servisi hazır olduğunda ayrı bir terminalde Node üzerinde `sudo ug-tls443 connect`, ardından girişte `sudo ug-tls443 status` çalıştırın. İlk bağlantıdan sonra Node üzerinde yukarıdaki `follow` komutuyla DNS takibini açabilirsiniz. Yeni standart kurulumda geçiş yedeği oluşturulmaz. Eski GOST TLS modeliyle yeni kurulum isteyenler için ayrı `entry` işlemi korunmuştur.
 
 GOST v3.3.3 SHA-256 doğrulamasıyla indirilir. Script eksik APT bağımlılıklarını ve girişte Certbot'u kurar. Certbot yenilemesi giriş servisini yeniden başlatabilir. Node sertifikası 730 gün geçerlidir. Bitişten önce yeniden eşleştirin. Durum için `sudo ug-tls443 status`, son kayıtlar için `sudo ug-tls443 logs` kullanın.
 
@@ -63,6 +95,6 @@ cd router443
 GOST_BIN=/path/to/verified/gost python3 -B -m unittest discover -v
 ```
 
-Veri testleri yalnız loopback kullanır. GOST ikilisi, OpenSSL ve iproute2 gerekir. Servis ve dosya geçiş testleri geçici dizinlerde systemd çağrılarını taklit eder. Gerçek VPS ayarları değişmez.
+Veri testleri yalnız loopback kullanır. GOST ikilisi, OpenSSL ve iproute2 gerekir. Servis ve dosya geçiş testleri geçici dizinlerde systemd çağrılarını taklit eder. Taşıma testi eski giriş çalışırken ikinci bir IP ve yeni bir sunucu sertifikasıyla TCP/UDP trafiğini doğrular. Certbot ve systemd çağrıları testte taklit edilir. Gerçek VPS ayarları değişmez.
 
 [GOST port yönlendirmesi](https://gost.run/en/tutorials/port-forwarding/) · [TLS ayarları](https://gost.run/en/tutorials/tls/) · [systemd port izinleri](https://man7.org/linux/man-pages/man5/systemd.resource-control.5.html)
