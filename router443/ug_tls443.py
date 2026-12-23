@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-"""UserrTM Router 443 • Shadowsocks over GOST TLS between client and entry, reverse mTLS to node."""
+"""UserrTM • Native Shadowsocks or GOST TLS on 443, reverse mTLS to Node."""
 import argparse
 import base64
 import contextlib
@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import signal
 import shutil
 import socket
 import ssl
@@ -64,7 +65,7 @@ def domain_name(raw):
 
 
 def vpn_port(raw):
-    require(str(raw) == "443", "Bu sürüm sadece 443/TCP kabul eder.")
+    require(str(raw) == "443", "Bu sürüm sadece 443 kabul eder.")
     return VPN_PORT
 
 
@@ -154,6 +155,23 @@ def entry_config(creds, allowed_ip, bind_host, tls_port, public_port, bridge_por
     }
 
 
+def native_config(config, public_port=VPN_PORT, bridge_port=BRIDGE):
+    """Keep admission and the mTLS listener. The public listeners never choose destinations."""
+    public, tunnel = config["services"]
+    bind_host = public["addr"].rsplit(":", 1)[0]
+    require(public["name"] == "vpn" and tunnel["name"] == "entry" and
+            public["addr"] == f"{bind_host}:{public_port}", "Giriş ayarları tanınmadı.")
+    services = []
+    for mode in ("tcp", "udp"):
+        listener = {"type": mode}
+        if mode == "udp":
+            listener["metadata"] = {"ttl": "60s", "readBufferSize": 65535, "readQueueSize": 128}
+        services.append({"name": "ss-" + mode, "addr": public["addr"],
+                         "listener": listener, "handler": {"type": mode},
+                         "forwarder": {"nodes": [{"name": "ss-only", "addr": f"{LOCAL}:{bridge_port}"}]}})
+    return {**config, "services": services + [tunnel]}
+
+
 def node_config(creds, domain, connect_host, tls_port, bind_host, ss_port, target_port, server_ca=None):
     tls = {"secure": True, "serverName": domain, "certFile": str(creds / "client.pem"),
            "keyFile": str(creds / "client.key"), "options": {"minVersion": "VersionTLS13"}}
@@ -193,7 +211,7 @@ def gateway_config(domain, connect_host, public_port, local_host, local_port, al
             "log": {"level": "warn", "output": "stderr"}}
 
 
-def loopback(binary, work):
+def loopback(binary, work, native=False):
     """Run disposable GOST peers and an echo target on IPv4 loopback only."""
     host, name = "127.0.0.1", "router.test"
     client_identity(work)
@@ -260,10 +278,16 @@ def loopback(binary, work):
         front_udp = reserve(ss_port, socket.SOCK_DGRAM)
         public, bridge = reserve(), reserve()
         public_port, bridge_port = public.getsockname()[1], bridge.getsockname()[1]
+        if native:
+            public_udp = reserve(public_port, socket.SOCK_DGRAM)
         bridge_udp = reserve(bridge_port, socket.SOCK_DGRAM)
         public.close()
         tls.close()
-        server = start("entry", entry_config(work, host, host, tls_port, public_port, bridge_port))
+        config = entry_config(work, host, host, tls_port, public_port, bridge_port)
+        if native:
+            public_udp.close()
+            config = native_config(config, public_port, bridge_port)
+        server = start("entry", config)
         trust = work / "test-ca.pem"
         ctx = ssl.create_default_context(cafile=str(trust))
         ctx.minimum_version = ssl.TLSVersion.TLSv1_3
@@ -286,7 +310,10 @@ def loopback(binary, work):
                 pass
         front.close()
         front_udp.close()
-        gateway = start("gateway", gateway_config(name, host, public_port, host, ss_port, host, trust))
+        if native:
+            gateway, ss_port = server, public_port
+        else:
+            gateway = start("gateway", gateway_config(name, host, public_port, host, ss_port, host, trust))
         data = os.urandom(1024)
 
         def receive(sock):
@@ -322,10 +349,11 @@ def loopback(binary, work):
             break
         else:
             raise RuntimeError("GOST üzerinden yerel UDP verisi alınamadı.")
-    print("Yerel test geçti. İstemci TLS, Node mTLS ve TCP/UDP veri dönüşü doğrulandı.")
+    front_type = "Doğrudan TCP/UDP" if native else "İstemci TLS"
+    print(f"Yerel test geçti. {front_type}, Node mTLS ve TCP/UDP veri dönüşü doğrulandı.")
 
 
-def unit_text(role, domain, port):
+def unit_text(role, domain, port, native=False):
     files = {"config.json": ROOT / "config.json"}
     limits = "CapabilityBoundingSet="
     if role == "entry":
@@ -339,6 +367,8 @@ SocketBindAllow=tcp:{port}
 SocketBindAllow=tcp:{BRIDGE}
 SocketBindAllow=udp:{BRIDGE}
 SocketBindDeny=any"""
+        if native:
+            limits = limits.replace("SocketBindDeny=any", f"SocketBindAllow=udp:{port}\nSocketBindDeny=any")
     else:
         files.update({"client.pem": ROOT / "client.pem", "client.key": ROOT / "client.key"})
     credentials = "\n".join(f"LoadCredential={k}:{v}" for k, v in files.items())
@@ -474,41 +504,53 @@ def service_active():
     return subprocess.run(["systemctl", "is-active", "--quiet", SERVICE]).returncode == 0
 
 
-def sockets_ok(role, port):
+def sockets_ok(role, port, native=False):
     pid = output("systemctl", "show", "-p", "MainPID", "--value", SERVICE)
     if not pid.isdigit() or int(pid) == 0:
         return False
     if role == "node":
         rows = output("ss", "-Hntp", "state", "established", f"dport = :{TLS_PORT}")
         return sum(f"pid={pid}," in s for s in rows.splitlines()) >= 2
-    if not owns_listeners(pid):
+    if not owns_listeners(pid, native):
         return False
     rows = output("ss", "-Hlnutp", f"sport = :{BRIDGE}")
     return {"tcp", "udp"} <= {s.split()[0] for s in rows.splitlines()
                              if f"pid={pid}," in s and s.split()[4] == f"{LOCAL}:{BRIDGE}"}
 
 
-def owns_listeners(pid):
+def owns_listeners(pid, native=False):
+    ports = [("-Hlntp", TLS_PORT), ("-Hlntp", VPN_PORT)]
+    if native:
+        ports.append(("-Hlnup", VPN_PORT))
     return pid.isdigit() and int(pid) > 0 and all(
-        f"pid={pid}," in output("ss", "-Hlntp", f"sport = :{p}") for p in (TLS_PORT, VPN_PORT)
-    )
+        f"pid={pid}," in output("ss", flags, f"sport = :{p}") for flags, p in ports)
+
+
+def report(message, *, file=None):
+    # A closed SSH session must not interrupt a rollback.
+    with contextlib.suppress(OSError):
+        print(message, file=file, flush=True)
 
 
 def show_status(state, wait=0):
     role, domain, port = state["role"], state["domain"], state["port"]
-    print(f"{role}  |  {domain}:{TLS_PORT} mTLS  |  {domain}:{port} TLS 1.3 (GOST istemcisi gerekli)  |  Node {LOCAL}:{TARGET}")
+    native = state.get("native") is True
+    front = "Shadowsocks TCP/UDP" if native else "GOST Relay + TLS"
+    if role == "node":
+        front = "müşteri protokolü giriş VPS'de belirlenir"
+    report(f"{role}  |  {domain}:{TLS_PORT} mTLS  |  {domain}:{port} {front}  |  Node {LOCAL}:{TARGET}")
     cert = (ROOT / "client.pem" if role == "node" else LE / ("ug-tls443-" + domain) / "cert.pem")
-    print(output("openssl", "x509", "-in", cert, "-noout", "-enddate"))
+    report(output("openssl", "x509", "-in", cert, "-noout", "-enddate"))
     if not service_active():
-        print("Servis etkin değil." + (" Hazırsa 'ug-tls443 connect' çalıştırın." if role == "node" else ""))
+        report("Servis etkin değil." + (" Hazırsa 'ug-tls443 connect' çalıştırın." if role == "node" else ""))
         return False
     deadline = time.monotonic() + wait
-    while not sockets_ok(role, port):
+    while not sockets_ok(role, port, native):
         if time.monotonic() >= deadline:
-            print("Servis açık, tünel henüz doğrulanmadı. 'ug-tls443 logs' ile kontrol edin.")
+            report("Servis açık, tünel henüz doğrulanmadı. 'ug-tls443 logs' ile kontrol edin.")
             return False
         time.sleep(0.5)
-    print("Girişte 443/TLS, 8443/mTLS ve yerel TCP/UDP tüneli açık." if role == "entry" else
+    report(f"Girişte 443 {front}, 8443/mTLS ve yerel TCP/UDP tüneli açık." if role == "entry" else
           "Node üzerinde iki tünel bağlantısı açık. Girişte de 'ug-tls443 status' çalıştırın.")
     return True
 
@@ -533,7 +575,7 @@ fi
 """
 
 
-def install(role, port):
+def install(role, port, native=False):
     require(not any(os.path.lexists(p) for p in (ROOT, UNIT, BIN, MANAGER, HOOK)),
             "Kurulum yolu dolu. 'ug-tls443 status' ile kontrol edin. Üzerine yazılmadı.")
     query = subprocess.run(["systemctl", "show", "-p", "LoadState", "--value", SERVICE],
@@ -546,15 +588,15 @@ def install(role, port):
         if role == "node":
             domain = domain_name(input("Yeni VPS'ye yönlenen alan adı: "))
             entry_ip = resolve_entry(domain)
-            print(f"Müşteri GOST TLS → {domain}:{port}/TCP, Node hedefi {LOCAL}:{TARGET}.")
-            print("Standart Shadowsocks tek başına bu porta bağlanamaz. Router tarafında GOST gerekir.")
+            print(f"Node → {domain}:{TLS_PORT} mTLS, Node hedefi {LOCAL}:{TARGET}.")
+            print(f"{port} üzerindeki müşteri protokolünü giriş VPS belirler.")
             say_yes("DNS adresi yeni giriş VPS'nize mi ait? Node hazırlansın mı?")
             prerequisites(role)
             check_target()
             client_identity(work)
             config = node_config(CRED, domain, entry_ip, TLS_PORT, LOCAL, BRIDGE, TARGET)
         else:
-            check_free(VPN_PORT)
+            check_free(VPN_PORT, udp=native)
             check_free(TLS_PORT)
             check_free(BRIDGE, udp=True)
             prerequisites(role)
@@ -564,20 +606,28 @@ def install(role, port):
             require(allowed.is_global and not allowed.is_multicast and str(allowed) != entry_ip,
                     "Node ve giriş farklı genel IPv4 adresleri kullanmalı.")
             print(output("openssl", "x509", "-in", work / "ca.pem", "-noout", "-fingerprint", "-sha256"))
-            print(f"Node {allowed} → {domain}:{TLS_PORT}/TCP (mTLS). Müşteri GOST TLS → {domain}:{port}/TCP.")
+            front = "standart Shadowsocks TCP/UDP" if native else "GOST Relay + TLS"
+            print(f"Node {allowed} → {domain}:{TLS_PORT}/TCP (mTLS). Müşteri {front} → {domain}:{port}.")
             say_yes("DNS bu VPS'ye mi ait ve SHA-256 parmak izi Node ile aynı mı?")
             config = entry_config(CRED, str(allowed), ANY, TLS_PORT, VPN_PORT, BRIDGE)
+            if native:
+                config = native_config(config)
         binary = work / "gost"
         download_gost(binary)
         with tempfile.TemporaryDirectory(dir=tmp) as test:
-            loopback(binary, Path(test))
+            loopback(binary, Path(test), native)
         if role == "entry":
             ensure_certificate(domain)
         state = dict(role=role, domain=domain, port=port, ip=entry_ip)
+        if native:
+            state["native"] = True
         publish_files(work, state, config)
         print("Yönetim komutu  sudo ug-tls443")
         if role == "node":
             print_code(state)
+        elif native:
+            print("Giriş hazır. Node'da 'sudo ug-tls443 connect' çalıştırın. Girişte 'sudo ug-tls443 status' ile kontrol edin.")
+            print(f"Standart Shadowsocks  {domain}:{port} TCP/UDP. Parola ve yöntem Marzban'dan alınır.")
         else:
             print("Giriş hazır. GOST istemci ayarı için 12 seçin. Node üzerinde 'sudo ug-tls443 connect' çalıştırın.")
             print(f"Ardından burada 'sudo ug-tls443 status' ile {port}/TLS ve tüneli kontrol edin.")
@@ -607,7 +657,8 @@ def publish_files(work, state, config):
             write(ROOT / f, (work / f).read_bytes(), 0o600)
         write(ROOT / "config.json", json.dumps(config, indent=2).encode(), 0o600)
         write(ROOT / "state.json", json.dumps(state).encode(), 0o600)
-        write(UNIT, unit_text(role, domain, port).encode(), 0o644)
+        native = state.get("native") is True
+        write(UNIT, unit_text(role, domain, port, native).encode(), 0o644)
         write(MANAGER, Path(__file__).read_bytes(), 0o755)
         if role == "entry":
             HOOK.parent.mkdir(parents=True, exist_ok=True)
@@ -619,7 +670,7 @@ def publish_files(work, state, config):
                 time.sleep(0.25)
                 require(service_active(), "Servis açılamadı. journalctl -u ug-tls443.service ile kontrol edin.")
                 pid = output("systemctl", "show", "-p", "MainPID", "--value", SERVICE)
-                if owns_listeners(pid):
+                if owns_listeners(pid, native):
                     break
             else:
                 raise RuntimeError("GOST 443/TCP ve 8443/TCP portlarını birlikte açamadı.")
@@ -640,6 +691,7 @@ def remove(state):
     cmd("systemctl", "disable", "--now", SERVICE)
     if state["role"] == "entry":
         HOOK.unlink(missing_ok=True)
+        (ROOT / "before-native.json").unlink(missing_ok=True)
     for path in [UNIT, MANAGER, BIN / "gost"] + [ROOT / f for f in
                  ("ca.pem", "client.key", "client.pem", "config.json", "state.json")]:
         path.unlink(missing_ok=True)
@@ -648,6 +700,132 @@ def remove(state):
         if not any(folder.iterdir()):
             folder.rmdir()
     print("Bu makinedeki tünel kaldırıldı. Certbot kayıtları, paketler ve diğer servisler korundu.")
+
+
+# The previous public release installed the verified file itself as the manager.
+LEGACY_SHA256 = "04397ce3b053204424329c68ecf8171a952a2f51e3d64c03d105add6fa8808d8"
+
+
+def atomic_write(path, data, mode):
+    """Write a complete sibling before atomically replacing one managed file."""
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            f.write(data)
+            f.flush()
+            os.fchmod(f.fileno(), mode)
+            os.fsync(f.fileno())
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+    fd = os.open(path.parent, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def managed_paths():
+    return {"config": (ROOT / "config.json", 0o600), "unit": (UNIT, 0o644),
+            "manager": (MANAGER, 0o755), "state": (ROOT / "state.json", 0o600)}
+
+
+def native_files(old):
+    """Recognize only the standard entry installation. Do not silently drop local edits."""
+    state = json.loads(old["state"])
+    require(state.get("role") == "entry" and state.get("port") == VPN_PORT and
+            not state.get("native"), "Önceki 443/TLS giriş VPS kurulumu gerekli.")
+    domain = domain_name(state["domain"])
+    require(state["domain"] == domain, "Beklenmeyen alan adı.")
+    config = json.loads(old["config"])
+    node = ipaddress.IPv4Interface(config["admissions"][0]["matchers"][0])
+    original = entry_config(CRED, str(node.ip), ANY, TLS_PORT, VPN_PORT, BRIDGE)
+    require(config == original, "Özel GOST ayarları bulundu. Dosyalara dokunulmadı.")
+    require(old["unit"] == unit_text("entry", domain, VPN_PORT).encode(),
+            "Servis ayarları değiştirilmiş. Dosyalara dokunulmadı.")
+    manager = Path(__file__).read_bytes()
+    require(hashlib.sha256(old["manager"]).hexdigest() == LEGACY_SHA256 or old["manager"] == manager,
+            "Kurulu yönetici sürümü tanınmadı. Dosyalara dokunulmadı.")
+    return {"config": json.dumps(native_config(config), indent=2).encode(),
+            "unit": unit_text("entry", domain, VPN_PORT, native=True).encode(),
+            "manager": manager, "state": json.dumps({**state, "native": True}).encode()}
+
+
+def publish_mode(files):
+    for name, (path, mode) in managed_paths().items():
+        if not path.exists() or path.read_bytes() != files[name]:
+            atomic_write(path, files[name], mode)
+    cmd("systemctl", "daemon-reload", timeout=45)
+    cmd("systemctl", "restart", SERVICE, timeout=50)
+    report("Giriş yeniden başladı. Node tünelleri bekleniyor…")
+    return show_status(json.loads(files["state"]), wait=60)
+
+
+def switch_entry(rollback=False):
+    """In-place change only on the entry. No account data, certificates or Node files are written."""
+    backup = ROOT / "before-native.json"
+    paths = managed_paths()
+    require(ROOT.is_dir() and not ROOT.is_symlink() and (ROOT / "state.json").is_file(),
+            "Önce mevcut 443 giriş VPS'sine bağlanın.")
+    state = json.loads((ROOT / "state.json").read_bytes())
+    require(state["role"] == "entry" and state["port"] == VPN_PORT,
+            "Yalnız 443 giriş VPS üzerinde çalıştırın. Node ayarları korunuyor.")
+    require(all(p.is_file() and not p.is_symlink() for p, _ in paths.values())
+            and not backup.is_symlink(), "Dosya yapısı tanınmadı.")
+    current = {name: p.read_bytes() for name, (p, _) in paths.items()}
+    if rollback:
+        require(backup.is_file(), "Bu girişte kayıtlı geçiş yedeği yok.")
+        saved = json.loads(backup.read_bytes())
+        old = {k: base64.b64decode(saved[k], validate=True) for k in paths}
+        new = native_files(old)
+        require(all(current[k] in (old[k], new[k]) for k in paths),
+                "Geçişten sonra yerel değişiklik yapılmış. Yedek korunuyor, üzerine yazılmadı.")
+        print("Önceki GOST TLS girişine dönülüyor…", flush=True)
+        require(publish_mode(old), "Eski ayarlar yazıldı. Tünel henüz doğrulanmadı, yedek korundu.")
+        backup.unlink()
+        print("Geri dönüş tamamlandı. 443 yeniden GOST Relay + TLS kullanıyor.")
+        return True
+    if state.get("native") is True:
+        print("Standart Shadowsocks zaten seçili. Servis yeniden başlatılmadı.")
+        return show_status(state, wait=10)
+
+    new = native_files(current)
+    snapshot = json.dumps({k: base64.b64encode(v).decode("ascii") for k, v in current.items()}).encode()
+    require(not backup.exists() or backup.read_bytes() == snapshot,
+            "Farklı bir yedek bulundu. Önce 'rollback' ile kontrol edin.")
+    require(service_active() and sockets_ok("entry", VPN_PORT),
+            "Önce mevcut tüneli kontrol edin: sudo ug-tls443 status")
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+        try:
+            udp.bind((ANY, VPN_PORT))
+        except OSError as exc:
+            raise RuntimeError("443/UDP kullanılamıyor. Mevcut servise dokunulmadı.") from exc
+    with tempfile.TemporaryDirectory(prefix="ug-native-", dir="/var/tmp") as tmp:
+        loopback(BIN / "gost", Path(tmp), native=True)
+    print(f"{state['domain']}:443 → standart Shadowsocks TCP/UDP. Node 8443/mTLS korunuyor.", flush=True)
+    if not backup.exists():
+        atomic_write(backup, snapshot, 0o600)
+    print(f"Yedek hazır  {backup}. Giriş kısa süreliğine yeniden başlatılacak.", flush=True)
+    try:
+        require(publish_mode(new), "Yeni giriş ve iki Node tüneli birlikte doğrulanamadı.")
+    except BaseException:
+        report("Geçiş başarısız oldu. Eski giriş ayarları geri yükleniyor…", file=sys.stderr)
+        try:
+            if publish_mode(current):
+                backup.unlink()
+                report("Eski GOST TLS girişi geri yüklendi.", file=sys.stderr)
+            else:
+                report("Eski dosyalar geri yüklendi. Node bağlantısını kontrol edin.", file=sys.stderr)
+        except BaseException as exc:
+            raise RuntimeError(f"Geri dönüş tamamlanamadı. Yedek {backup}. İndirdiğiniz dosyayla 'rollback' çalıştırın.") from exc
+        raise
+    print("HAZIR  Standart ss:// profiliyle bağlanın. GOST istemcisi gerekmez.")
+    print("Geri dönüş  sudo ug-tls443 rollback")
+    return True
+
+
+def interrupted(signum, frame):
+    raise KeyboardInterrupt
 
 
 def manage(action):
@@ -679,7 +857,9 @@ def client_file():
     """Create just the customer-side config. Never copy a server or Node key."""
     statefile = ROOT / "state.json"
     if os.geteuid() == 0 and statefile.is_file():
-        domain = domain_name(json.loads(statefile.read_text())["domain"])
+        state = json.loads(statefile.read_text())
+        require(not state.get("native"), "Bu girişte doğrudan Marzban ss:// profilini kullanın. GOST istemcisi gerekmez.")
+        domain = domain_name(state["domain"])
     else:
         domain = domain_name(input("Giriş VPS alan adı: "))
     host = resolve_entry(domain)
@@ -699,17 +879,19 @@ def client_file():
 def main():
     os.umask(0o077)
     os.environ["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-    options = ["node", "entry", "connect", "code", "status", "logs", "start", "restart", "stop", "test", "remove", "client"]
+    options = ["node", "entry-native", "connect", "code", "status", "logs", "start", "restart",
+               "stop", "test", "remove", "client", "native", "rollback", "entry"]
     parser = argparse.ArgumentParser(description="UserrTM Router • GOST mTLS • TCP/UDP")
     parser.add_argument("action", choices=options, nargs="?")
     args = parser.parse_args()
     action = args.action
     if action is None:
-        print("Müşteri 443/TLS • Node 8443/mTLS • Router üzerinde GOST v3 gerekir.\n"
-              "1  Node hazırla      2  Giriş kur       3  Node bağla\n"
+        print("Müşteri 443 • Node 8443/mTLS • Güncelleme için 13, yeni standart giriş için 2\n"
+              "1  Node hazırla      2  SS giriş kur    3  Node bağla\n"
               "4  Eşleştirme kodu   5  Durum           6  Son kayıtlar\n"
               "7  Başlat            8  Yeniden başlat  9  Durdur\n"
-              "10 Yerel test        11 Kaldır          12 İstemci JSON\n0  Çıkış")
+              "10 Yerel test        11 Kaldır          12 Eski GOST istemci JSON\n"
+              "13 SS 443'e geçir    14 Geri dön        15 Eski GOST TLS giriş kur\n0  Çıkış")
         choice = input("Seçim: ").strip()
         if choice == "0":
             return 0
@@ -728,14 +910,22 @@ def main():
                 download_gost(binary)
             test = Path(tmp) / "test"
             test.mkdir()
-            loopback(binary, test)
+            statefile = ROOT / "state.json"
+            native = os.geteuid() == 0 and statefile.is_file() and json.loads(statefile.read_bytes()).get("native")
+            loopback(binary, test, bool(native))
         return 0
     require(os.geteuid() == 0, "sudo ile çalıştırın.")
     require(Path("/run/systemd/system").is_dir() and Path("/etc/debian_version").exists(),
             "systemd çalışan Ubuntu 22.04/24.04 veya Debian 12+ VPS kullanın.")
     with open("/run/ug-tls443-install.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if action in ("node", "entry"):
+        if action in ("native", "rollback"):
+            for sig in (signal.SIGHUP, signal.SIGTERM):
+                signal.signal(sig, interrupted)
+            return 0 if switch_entry(rollback=(action == "rollback")) else 1
+        if action == "entry-native":
+            install("entry", VPN_PORT, native=True)
+        elif action in ("node", "entry"):
             install(action, VPN_PORT)
         elif not manage(action):
             return 1
@@ -749,5 +939,5 @@ if __name__ == "__main__":
         sys.exit("İptal edildi.")
     except subprocess.CalledProcessError as e:
         sys.exit(f"HATA  {e.cmd[0]} başarısız (kod {e.returncode}). Yukarıdaki açıklamayı kontrol edin.")
-    except (ValueError, RuntimeError, OSError, EOFError, tarfile.TarError, KeyError) as e:
+    except (ValueError, RuntimeError, OSError, EOFError, tarfile.TarError, KeyError, IndexError, subprocess.TimeoutExpired) as e:
         sys.exit(f"HATA  {e}")

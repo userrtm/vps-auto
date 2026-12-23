@@ -56,21 +56,24 @@ def forward(name, port, destination):
                 forwarder={'nodes': [dict(name='only', addr=destination)]})
 
 
-def probe(binary, domain, host, port, cipher, password, url, expected_ip):
-    """Fixed HTTPS destination through SS, GOST TLS and the existing reverse tunnel."""
+def probe(binary, domain, host, port, cipher, password, url, expected_ip, native=False):
+    """Fixed HTTPS destination through SS, optional client TLS and the reverse tunnel."""
     binary = Path(binary).resolve(strict=True)
     target = urlsplit(url)
     with socket.socket() as a, socket.socket() as b:
         a.bind((LO, 0))
         b.bind((LO, 0))
         gateway, check = a.getsockname()[1], b.getsockname()[1]
-    tls = dict(secure=True, serverName=domain, options={'minVersion': 'VersionTLS13'})
-    config = dict(log={'level': 'error', 'output': 'stderr'}, chains=[
-        chain('gateway', f'{host}:{port}', {'type': 'relay'}, {'type': 'tls', 'tls': tls}),
-        chain('check', f'{LO}:{gateway}', {'type': 'ss', 'auth': {'username': cipher,
-              'password': password}}, {'type': 'tcp'})],
-        services=[forward('gateway', gateway, '127.0.0.1:12910'),
-                  forward('check', check, f'{target.hostname}:{target.port or 443}')])
+    address = f'{host}:{port}'
+    config = dict(log={'level': 'error', 'output': 'stderr'}, chains=[], services=[])
+    if not native:
+        tls = dict(secure=True, serverName=domain, options={'minVersion': 'VersionTLS13'})
+        config['chains'].append(chain('gateway', address, {'type': 'relay'}, {'type': 'tls', 'tls': tls}))
+        config['services'].append(forward('gateway', gateway, '127.0.0.1:12910'))
+        address = f'{LO}:{gateway}'
+    connector = {'type': 'ss', 'auth': {'username': cipher, 'password': password}}
+    config['chains'].append(chain('check', address, connector, {'type': 'tcp'}))
+    config['services'].append(forward('check', check, f'{target.hostname}:{target.port or 443}'))
     with tempfile.TemporaryDirectory() as work, contextlib.ExitStack() as stack:
         # Keep the SS key out of files on disk, command arguments, output and the environment.
         fd = os.memfd_create('ug-probe')
@@ -135,9 +138,13 @@ def main():
     if state['role'] != 'entry' or state['port'] != 443:
         sys.exit('Bu kontrolü giriş VPS üzerinde çalıştırın.')
     domain = state['domain']
-    print('Giriş sertifikası doğrulanıyor:', domain, flush=True)
-    with tls_connection(LO, 443, domain) as s:
-        print('443/TCP OK |', s.version(), '| Sertifika bitişi', s.getpeercert().get('notAfter'))
+    native = state.get('native') is True
+    if native:
+        print('Standart Shadowsocks 443/TCP |', domain, '| Node tüneli 8443/mTLS')
+    else:
+        print('Giriş sertifikası doğrulanıyor:', domain, flush=True)
+        with tls_connection(LO, 443, domain) as s:
+            print('443/TCP OK |', s.version(), '| Sertifika bitişi', s.getpeercert().get('notAfter'))
     if not sys.stdin.isatty():
         sys.exit('Parola için doğrudan bir SSH terminali kullanın.')
     print('Test, IP karşılaştırması için api.ipify.org adresine iki HTTPS isteği yapar.')
@@ -148,9 +155,9 @@ def main():
         method, key = credential(getpass.getpass('ss:// linki veya yöntem:şifre (gizli): '))
     except (ValueError, UnicodeError):
         sys.exit('Geçerli bir standart SS anahtarı gerekli. Desteklenen yöntemler: ' + ', '.join(CIPHERS))
-    print('GOST TLS → mTLS → Node Shadowsocks → HTTPS deneniyor…', flush=True)
+    print(('Standart SS' if native else 'GOST TLS') + ' → mTLS → Node Shadowsocks → HTTPS deneniyor…', flush=True)
     try:
-        actual = probe('/usr/local/lib/ug-tls443/gost', domain, LO, 443, method, key, API, None)
+        actual = probe('/usr/local/lib/ug-tls443/gost', domain, LO, 443, method, key, API, None, native=native)
     except (OSError, http.client.HTTPException, ValueError):
         sys.exit('Tünelden geçerli HTTPS yanıtı alınamadı. Hesabı, yöntemi, Node çıkışını ve ug-tls443 status çıktısını kontrol edin.')
     print('VPN üzerinden çıkış IP:', actual)
