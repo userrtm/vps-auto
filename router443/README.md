@@ -9,14 +9,64 @@ Bu sürümde müşteri mevcut Marzban `ss://` profiliyle giriş VPS'sinin alan a
 | Node → giriş VPS | Node'un başlattığı ters tünel, 8443/TCP, karşılıklı TLS 1.3 ve Node IP kısıtlaması |
 | Node içi | Marzban Shadowsocks, 127.0.0.1:1194, kullanıcı doğrulaması ve internet çıkışı |
 
-## Aynı alan adını yeni bir giriş IP'sine taşıma
+## Aynı Node'a birden fazla giriş VPS'si bağlama
+
+Var olan bir Node bağlantısıyla başlayın. Her girişin kendine ait alan adı veya alt alan adı ve farklı bir IPv4 adresi olmalıdır. Tüm girişler aynı Node üzerindeki **yalnızca 127.0.0.1:1194 TCP/UDP** hedefine gider. Marzban kullanıcıları, yöntemleri ve kotaları ortak kalır. Yönetici giriş sayısı için sabit sınır koymaz. Her ek giriş çalışan bir GOST süreci, sertifika çifti ve DNS kontrolü gerektirir. Gerçek kapasite CPU, bellek, bant genişliği ve eşzamanlı bağlantı sayısına bağlıdır.
+
+### Bir kez Node üzerinde
+
+Aşağıdaki örnekte `NODE_GENEL_IPV4` ve e-posta adresini kendi bilgilerinizle değiştirin. `--agree-tos` yeni girişte sertifika istenirken [Let's Encrypt koşullarını](https://letsencrypt.org/repository/) kabul eder. Onayın her yeni VPS'de sorulması için bu seçeneği çıkarın.
+
+```bash
+cd ~ &&
+curl -fsSL https://raw.githubusercontent.com/userrtm/vps-auto/router-mtls/router443/ug_tls443.py -o ug443.py &&
+echo '2eff06d3c42b8005b8fb69233b2a6d6e872e1f13fdd96cac78e6c036428f692c  ug443.py' | sha256sum -c - &&
+sudo /usr/bin/python3 -I ug443.py multi --node-ip NODE_GENEL_IPV4 --email admin@example.org --agree-tos
+```
+
+Mevcut bağlantı, giriş sunucusu ve Marzban korunur. İlk bağlantı yeni listede kendi alan adıyla görünür. Sabit bir sürüm için indirme adresindeki dal yerine tam commit kimliğini kullanıp aynı kimliği `--ref` ile vermenizi öneririz. İndirilen sürümün SHA-256 değeri eşleşmiyorsa komut durur.
+
+### Her yeni giriş için
+
+1. Size ait bir alan adının tek A kaydını yeni giriş VPS'sinin IPv4 adresine yönlendirin. DNS proxy ve AAAA kapalı olmalıdır. 443/TCP ve UDP müşterilere, 8443/TCP yalnız Node çıkış IP'sine ve 80/TCP Let's Encrypt HTTP-01 için açık olmalıdır. 12910 dışarıya açılmaz.
+2. **Node üzerinde** `sudo ug-tls443 add` çalıştırın. Alan adını girin. Bir önceki domaini tekrar kullanmak o girişi taşımak anlamına gelir. Taşıma için aşağıdaki `command` işlemini kullanın.
+3. **Yalnız o giriş VPS'sinde** Node'un ürettiği tam kurulum satırını çalıştırın. Aynı alan adını girin. Satır o girişe özel genel CA sertifikasını, Node IP'sini ve e-postayı içerir. Özel anahtar Node'da kalır. Komutu paylaşmayın.
+4. İlk bağlantı doğrulanana kadar listede `KURULUM BEKLİYOR` görünür. Giriş hazır olduğunda Node, sertifikayı ve mTLS eşleşmesini denetleyip tüneli çalıştırır. `sudo ug-tls443 list` ile doğrulayın. `BAĞLI` iki Node bağlantısını gösterir. Dış ağdan erişimi ayrıca deneyin.
+5. Marzban'da mevcut 1194 Shadowsocks inbound'una her domain için ayrı Host ekleyin. Port 443 ve standart Shadowsocks kullanın. Yeni hesap açmanız gerekmez. Bu script paneldeki Host kayıtlarını değiştirmez.
+
+### Node komutları
+
+Aşağıdaki komutlardaki `edge.example.org` yerini kayıtlı girişin tam alan adıyla değiştirin. Seçim için sıra numarası gerekmez.
+
+| Amaç | Komut |
+| --- | --- |
+| Menü | `sudo ug-tls443` |
+| Yeni giriş ekleme | `sudo ug-tls443 add` |
+| Tüm girişleri görme | `sudo ug-tls443 list` |
+| Tekrar kurulum veya aynı domaini başka IP'ye taşıma | `sudo ug-tls443 command edge.example.org` |
+| Hemen DNS kontrolü | `sudo ug-tls443 sync edge.example.org` |
+| Sadece bu girişi durdurma | `sudo ug-tls443 stop edge.example.org` |
+| Başlatma | `sudo ug-tls443 start edge.example.org` |
+| Yeniden başlatma | `sudo ug-tls443 restart edge.example.org` |
+| Son servis kayıtları | `sudo ug-tls443 logs edge.example.org` |
+| Yalnız bu bağlantıyı ve Node'daki eşleştirmesini silme | `sudo ug-tls443 delete edge.example.org` |
+
+Her giriş kendi DNS kaydını yaklaşık 30 saniyede bir kontrol eder. DNS'i değiştirirken diğer girişlerin adreslerini kullanmayın. Yalnız IP değiştirecekseniz girişi silmeyin. Aynı alan adına ait kurulum komutunu yeni VPS'de çalıştırın. Node sertifikayı doğruladıktan sonra yalnız ilgili tüneli yeniden başlatır. DNS önbelleği nedeniyle ek süre gerekebilir.
+
+### Kaldırma
+
+Node üzerinde `delete` komutu onaydan sonra yalnız seçilen bağlantının özel anahtarını ve dosyalarını siler. İlk girişi de silebilirsiniz. Diğer girişler kendi servislerinde kalır. Uzak VPS'ye SSH ile işlem yapılmaz. İlgili giriş VPS'sindeki güncel servisi de kaldırmak için yalnız orada `sudo ug-tls443 remove-entry` çalıştırın. Eski sürümde bu komut bulunmazsa makinenin giriş rolünde olduğunu doğruladıktan sonra o VPS'de `sudo ug-tls443 remove` kullanın. Silinen alan adını ileride tekrar eklemek yeni bir eşleştirme oluşturur. Eski giriş kurulumu yeni kimliği kabul etmez. Kalan Host kaydını panelden kaldırın.
+
+Tüm girişler tek tek silinmişse Node'da `sudo ug-tls443 remove-manager` ile boş yöneticiyi kaldırabilirsiniz. Marzban korunur. Çoklu moddaki girişleri yönetmek için yukarıdaki tabloyu kullanın. Sonraki tek giriş bölümü eski kurulumlarla uyumluluk içindir.
+
+## Tek giriş modunda aynı alan adını yeni bir IP'ye taşıma
 
 Çalışan bir Node ile başlayın. Yeni sürümü **bir kez Node üzerinde** kurun. Aşağıdaki ilk komut bloğuyla yöneticiyi indirin. Takibi etkinleştirirken örnek e-posta adresini kendi adresinizle, örnek IP'yi Node'un genel çıkış IPv4 adresiyle değiştirin. `--agree-tos` seçeneği yeni sertifika alınırken [Let's Encrypt koşullarını](https://letsencrypt.org/repository/) kabul eder. Bu seçeneği çıkarırsanız yeni girişte onay sorulur.
 
 ```bash
 cd ~ &&
 curl -fsSL https://raw.githubusercontent.com/userrtm/vps-auto/router-mtls/router443/ug_tls443.py -o ug443.py &&
-echo 'e679f02ffb4f2e322f6af63efdd1cadb094218ddf187637ecf31493371d649e2  ug443.py' | sha256sum -c -
+echo '2eff06d3c42b8005b8fb69233b2a6d6e872e1f13fdd96cac78e6c036428f692c  ug443.py' | sha256sum -c -
 ```
 
 ```bash
@@ -48,7 +98,7 @@ Node, `cd ~ && curl` ile başlayan bir **giriş kurulum komutu** üretir. Tekrar
 ```bash
 cd ~ &&
 curl -fsSL https://raw.githubusercontent.com/userrtm/vps-auto/router-mtls/router443/ug_tls443.py -o ug_native443.py &&
-echo 'e679f02ffb4f2e322f6af63efdd1cadb094218ddf187637ecf31493371d649e2  ug_native443.py' | sha256sum -c - &&
+echo '2eff06d3c42b8005b8fb69233b2a6d6e872e1f13fdd96cac78e6c036428f692c  ug_native443.py' | sha256sum -c - &&
 sudo /usr/bin/python3 -I ug_native443.py native
 ```
 
@@ -84,7 +134,7 @@ Bu bölüm henüz Node ve giriş kurulmamış bir sistem içindir. Yeni kuruluml
 
 1. Node üzerinde `sudo /usr/bin/python3 -I ~/ug443.py node` çalıştırın. Giriş alan adını doğrulayın. UG443 kodunu ve parmak izini alın. Node'da Shadowsocks 1194 TCP ve UDP üzerinden yerel olarak dinlemelidir.
 2. Girişte `sudo /usr/bin/python3 -I ~/ug443.py entry-native` çalıştırın. Önce alan adını, ardından UG443 kodunu ve Node'un çıkış IPv4 adresini girin. Parmak izlerini karşılaştırın. Let's Encrypt koşullarını kabul ettiğinizde alan adı sertifikası alınır.
-3. Giriş servisi hazır olduğunda ayrı bir terminalde Node üzerinde `sudo ug-tls443 connect`, ardından girişte `sudo ug-tls443 status` çalıştırın. İlk bağlantıdan sonra Node üzerinde yukarıdaki `follow` komutuyla DNS takibini açabilirsiniz. Yeni standart kurulumda geçiş yedeği oluşturulmaz. Eski GOST TLS modeliyle yeni kurulum isteyenler için ayrı `entry` işlemi korunmuştur.
+3. Giriş servisi hazır olduğunda ayrı bir terminalde Node üzerinde `sudo ug-tls443 connect`, ardından girişte `sudo ug-tls443 status` çalıştırın. İlk bağlantıdan sonra çoklu giriş için Node üzerinde yukarıdaki `multi` komutunu kullanın. Tek giriş için `follow` yeterlidir. Yeni standart kurulumda geçiş yedeği oluşturulmaz. Eski GOST TLS modeliyle yeni kurulum isteyenler için ayrı `entry` işlemi korunmuştur.
 
 GOST v3.3.3 SHA-256 doğrulamasıyla indirilir. Script eksik APT bağımlılıklarını ve girişte Certbot'u kurar. Certbot yenilemesi giriş servisini yeniden başlatabilir. Node sertifikası 730 gün geçerlidir. Bitişten önce yeniden eşleştirin. Durum için `sudo ug-tls443 status`, son kayıtlar için `sudo ug-tls443 logs` kullanın.
 
@@ -95,6 +145,6 @@ cd router443
 GOST_BIN=/path/to/verified/gost python3 -B -m unittest discover -v
 ```
 
-Veri testleri yalnız loopback kullanır. GOST ikilisi, OpenSSL ve iproute2 gerekir. Servis ve dosya geçiş testleri geçici dizinlerde systemd çağrılarını taklit eder. Taşıma testi eski giriş çalışırken ikinci bir IP ve yeni bir sunucu sertifikasıyla TCP/UDP trafiğini doğrular. Certbot ve systemd çağrıları testte taklit edilir. Gerçek VPS ayarları değişmez.
+Veri testleri yalnız loopback kullanır. Dört girişin ortak hedefe eşzamanlı aktarımı, bağımsız anahtarlar, tek bir bağlantının durması ve diğerlerinin kesintisiz veri dönüşü kontrol edilir. GOST ikilisi, OpenSSL ve iproute2 gerekir. Servis ve dosya geçiş testleri geçici dizinlerde systemd çağrılarını taklit eder. Taşıma testi eski giriş çalışırken ikinci bir IP ve yeni bir sunucu sertifikasıyla TCP/UDP trafiğini doğrular. Certbot ve systemd çağrıları testte taklit edilir. Gerçek VPS ayarları değişmez.
 
 [GOST port yönlendirmesi](https://gost.run/en/tutorials/port-forwarding/) · [TLS ayarları](https://gost.run/en/tutorials/tls/) · [systemd port izinleri](https://man7.org/linux/man-pages/man5/systemd.resource-control.5.html)
