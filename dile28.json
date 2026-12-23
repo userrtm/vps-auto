@@ -938,7 +938,7 @@
           "down": 29917910206,
           "total": 0,
           "allTime": 32881229206,
-          "remark": "mx-us-udp",
+          "remark": "router4",
           "enable": true,
           "expiryTime": 0,
           "trafficReset": "never",
@@ -947,8 +947,8 @@
           "port": 532,
           "protocol": "tunnel",
           "settings": {
-            "address": "43.165.65.65",
-            "port": 2091,
+            "address": "43.165.2.143",
+            "port": 257,
             "portMap": {},
             "network": "tcp,udp",
             "followRedirect": false
